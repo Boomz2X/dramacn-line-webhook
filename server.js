@@ -1,21 +1,26 @@
 /**
- * DramaCN — LINE Webhook (แยกโฮสต์ สำหรับ Render / Railway)
- * ENV ที่ต้องตั้ง:
- *   LINE_TOKEN   = Channel access token (long-lived) จาก Messaging API
- *   LINE_SECRET  = Channel secret จาก Messaging API (Basic settings)
- *   SITE_URL     = https://dramacn.talk4fun.net  (ลิงก์ในปุ่ม)
- *   BRAND        = DramaCN
+ * DramaCN — LINE webhook relay for Render.
+ * LINE OA continues to call this Render service. The raw signed request is
+ * forwarded to the PHP application's line_webhook.php, which handles replies,
+ * Flex cards, top-ups, key orders, AI, and notifications.
+ *
+ * Required Render environment:
+ *   LINE_SECRET        Messaging API channel secret
+ *   SITE_URL           https://dramacn.talk4fun.net
+ *   SITE_WEBHOOK_URL   https://dramacn.talk4fun.net/line_webhook.php (optional; derived from SITE_URL)
  */
 const http = require('http');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
-const TOKEN = (process.env.LINE_TOKEN || '').trim();
 const SECRET = (process.env.LINE_SECRET || '').trim();
 const SITE = (process.env.SITE_URL || 'https://dramacn.talk4fun.net').replace(/\/$/, '');
-const BRAND = process.env.BRAND || 'DramaCN';
+const FORWARD_URL = (process.env.SITE_WEBHOOK_URL || SITE + '/line_webhook.php').trim();
+const BRAND = (process.env.BRAND || 'DramaCN').trim();
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const FORWARD_TIMEOUT_MS = 25000;
 
-let last = { at: null, summary: null };
+let last = { at: null, summary: null, upstream_status: null };
 
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -26,122 +31,66 @@ function json(res, code, obj) {
   res.end(body);
 }
 
-function verifySignature(raw, sig) {
-  if (!SECRET) return true; // เทสโดยไม่ใส่ secret
-  if (!sig) return false;
-  const hash = crypto.createHmac('sha256', SECRET).update(raw).digest('base64');
+function validForwardUrl() {
   try {
-    return crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(sig));
+    return new URL(FORWARD_URL).protocol === 'https:';
   } catch {
     return false;
   }
 }
 
-async function lineApi(path, body) {
-  if (!TOKEN) return { err: 'no token' };
-  const r = await fetch('https://api.line.me' + path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + TOKEN,
-    },
-    body: JSON.stringify(body),
-  });
-  if (r.ok) return { ok: 1 };
-  const t = await r.text();
-  return { err: t || 'HTTP ' + r.status };
+function verifySignature(raw, signature) {
+  if (!SECRET || !signature) return false;
+  const expected = Buffer.from(
+    crypto.createHmac('sha256', SECRET).update(raw).digest('base64'),
+    'utf8',
+  );
+  const supplied = Buffer.from(String(signature), 'utf8');
+  if (expected.length !== supplied.length) return false;
+  return crypto.timingSafeEqual(expected, supplied);
 }
 
-function menuFlex() {
-  return {
-    type: 'flex',
-    altText: BRAND + ' เมนู',
-    contents: {
-      type: 'bubble',
-      size: 'mega',
-      header: {
-        type: 'box',
-        layout: 'vertical',
-        paddingAll: '16px',
-        backgroundColor: '#1a237e',
-        contents: [
-          { type: 'text', text: BRAND, weight: 'bold', color: '#ffffff', size: 'lg' },
-        ],
-      },
-      body: {
-        type: 'box',
-        layout: 'vertical',
-        paddingAll: '16px',
-        contents: [
-          {
-            type: 'text',
-            text:
-              'สวัสดีครับ ยินดีให้บริการ\n\n🟢 สั่งซื้อ / เติมเงิน\n🟡 ปัญหาการใช้งาน แจ้งในแชทนี้ได้\n🔴 ซัพพอร์ตเฉพาะระบบเว็บ',
-            wrap: true,
-            size: 'sm',
-            color: '#333333',
-          },
-        ],
-      },
-      footer: {
-        type: 'box',
-        layout: 'vertical',
-        spacing: 'sm',
-        paddingAll: '12px',
-        contents: [
-          {
-            type: 'button',
-            style: 'primary',
-            color: '#06C755',
-            action: { type: 'uri', label: 'เปิดเว็บดูซีรีส์', uri: SITE + '/' },
-          },
-          {
-            type: 'button',
-            style: 'secondary',
-            action: { type: 'uri', label: 'เติมเงิน / ซื้อแพ็ก', uri: SITE + '/#topup' },
-          },
-        ],
-      },
-    },
-  };
-}
-
-async function handleEvents(events) {
-  let n = 0;
-  const errors = [];
-  for (const ev of events || []) {
-    const type = ev.type || '';
-    if (['delivery', 'read', 'unsend'].includes(type)) continue;
-    if (!['follow', 'message', 'postback', 'join'].includes(type)) continue;
-    n++;
-    const reply = ev.replyToken || '';
-    const userId = (ev.source && ev.source.userId) || '';
-
-    const text =
-      'สวัสดีครับ ยินดีต้อนรับ ' +
-      BRAND +
-      '\n\nดูซีรีส์: ' +
-      SITE +
-      '/\nเติมเงิน: ' +
-      SITE +
-      '/#topup';
-
-    if (reply) {
-      const r = await lineApi('/v2/bot/message/reply', {
-        replyToken: reply,
-        messages: [{ type: 'text', text }],
-      });
-      if (r.err) errors.push('reply:' + r.err);
+async function readRawBody(req) {
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > MAX_BODY_BYTES) {
+      const err = new Error('payload_too_large');
+      err.statusCode = 413;
+      throw err;
     }
-    if (userId) {
-      const r2 = await lineApi('/v2/bot/message/push', {
-        to: userId,
-        messages: [menuFlex()],
-      });
-      if (r2.err) errors.push('push:' + r2.err);
-    }
+    chunks.push(chunk);
   }
-  return { n, errors };
+  return Buffer.concat(chunks);
+}
+
+async function forwardToSite(raw, signature, retryKey, contentType) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FORWARD_TIMEOUT_MS);
+  try {
+    const headers = {
+      'Content-Type': contentType || 'application/json',
+      'X-Line-Signature': signature,
+      'X-Forwarded-By': 'dramacn-line-webhook-render',
+    };
+    if (retryKey) headers['X-Line-Retry-Key'] = retryKey;
+    const response = await fetch(FORWARD_URL, {
+      method: 'POST',
+      headers,
+      body: raw,
+      signal: controller.signal,
+    });
+    // Do not return the PHP body to LINE; retain only a small excerpt for logs.
+    const responseText = await response.text();
+    return {
+      ok: response.ok,
+      status: response.status,
+      detail: responseText.slice(0, 300),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -150,12 +99,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET') {
     return json(res, 200, {
       ok: 1,
-      service: 'DramaCN LINE Webhook (Render)',
-      token_set: !!TOKEN,
+      service: 'DramaCN LINE Webhook Relay (Render)',
+      brand: BRAND,
       secret_set: !!SECRET,
-      site: SITE,
+      forward_configured: validForwardUrl(),
+      forward_to: FORWARD_URL,
       last_event_at: last.at,
       last_summary: last.summary,
+      last_upstream_status: last.upstream_status,
     });
   }
 
@@ -163,33 +114,52 @@ const server = http.createServer(async (req, res) => {
     return json(res, 405, { err: 'method' });
   }
 
-  const chunks = [];
-  for await (const c of req) chunks.push(c);
-  const raw = Buffer.concat(chunks);
-  const sig = req.headers['x-line-signature'] || '';
-
-  if (!verifySignature(raw, sig)) {
-    last = { at: new Date().toISOString(), summary: 'bad_signature' };
-    return json(res, 200, { err: 'bad signature' });
-  }
-
-  let body;
+  let raw;
   try {
-    body = JSON.parse(raw.toString('utf8') || '{}');
-  } catch {
-    last = { at: new Date().toISOString(), summary: 'bad_json' };
-    return json(res, 200, {});
+    raw = await readRawBody(req);
+  } catch (err) {
+    last = { at: new Date().toISOString(), summary: 'payload_too_large', upstream_status: null };
+    return json(res, err.statusCode || 400, { err: err.message || 'invalid_request' });
   }
 
-  const result = await handleEvents(body.events);
-  last = {
-    at: new Date().toISOString(),
-    summary: result.n ? 'handled_' + result.n : 'no_events',
-    errors: result.errors,
-  };
-  return json(res, 200, {});
+  const signature = String(req.headers['x-line-signature'] || '');
+  if (!SECRET) {
+    last = { at: new Date().toISOString(), summary: 'missing_line_secret', upstream_status: null };
+    return json(res, 503, { err: 'webhook_not_configured' });
+  }
+  if (!verifySignature(raw, signature)) {
+    last = { at: new Date().toISOString(), summary: 'bad_signature', upstream_status: null };
+    return json(res, 401, { err: 'bad_signature' });
+  }
+  if (!validForwardUrl()) {
+    last = { at: new Date().toISOString(), summary: 'invalid_forward_url', upstream_status: null };
+    return json(res, 503, { err: 'forward_url_must_be_https' });
+  }
+
+  try {
+    const result = await forwardToSite(
+      raw,
+      signature,
+      String(req.headers['x-line-retry-key'] || ''),
+      String(req.headers['content-type'] || 'application/json'),
+    );
+    last = {
+      at: new Date().toISOString(),
+      summary: result.ok ? 'forwarded' : 'site_rejected',
+      upstream_status: result.status,
+    };
+    if (!result.ok) {
+      console.error('DramaCN site webhook rejected relay:', result.status, result.detail);
+      return json(res, 502, { err: 'site_webhook_failed', upstream_status: result.status });
+    }
+    return json(res, 200, { ok: 1, forwarded: true });
+  } catch (err) {
+    last = { at: new Date().toISOString(), summary: 'forward_error', upstream_status: null };
+    console.error('DramaCN site webhook relay failed:', err && err.message ? err.message : err);
+    return json(res, 502, { err: 'site_webhook_unreachable' });
+  }
 });
 
 server.listen(PORT, () => {
-  console.log('DramaCN LINE webhook on :' + PORT);
+  console.log('DramaCN LINE webhook relay on :' + PORT);
 });
